@@ -1,8 +1,18 @@
 package main
 
 import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
+	"time"
+
+	"github.com/docker/go-plugins-helpers/volume"
 )
 
 // TestBuildMountArgs tests the logic for building mount command arguments
@@ -271,4 +281,241 @@ func buildAuthArgs(options map[string]string) []string {
 	}
 
 	return args
+}
+
+// TestHelperProcess isn't a real test; it is invoked as a subprocess by
+// fakeExecCommand to simulate juicefs CLI behaviors without external binaries.
+func TestHelperProcess(t *testing.T) {
+	if os.Getenv("GO_WANT_HELPER_PROCESS") != "1" {
+		return
+	}
+	args := os.Args
+	for i, arg := range args {
+		if arg == "--" {
+			args = args[i+1:]
+			break
+		}
+	}
+	if len(args) < 2 {
+		os.Exit(0)
+	}
+	subcmd := args[1]
+	mode := os.Getenv("HELPER_MOUNT_MODE")
+
+	switch subcmd {
+	case "format", "auth":
+		os.Exit(0)
+	case "mount":
+		switch mode {
+		case "fail":
+			fmt.Fprintln(os.Stderr, "load setting: check version: allowed minimum version: 1.1.0-A")
+			os.Exit(1)
+		case "hang":
+			if pidFile := os.Getenv("HELPER_PID_FILE"); pidFile != "" {
+				_ = os.WriteFile(pidFile, []byte(fmt.Sprintf("%d", os.Getpid())), 0600)
+			}
+			time.Sleep(30 * time.Second)
+			os.Exit(0)
+		case "exit0":
+			os.Exit(0)
+		case "sleep_short":
+			time.Sleep(300 * time.Millisecond)
+			os.Exit(0)
+		}
+	}
+	os.Exit(0)
+}
+
+func withHelperExec(t *testing.T, mode string, extraEnv ...string) {
+	t.Helper()
+	origExec := execCommand
+	origReady := isMountpointReady
+	origInterval := mountPollInterval
+	t.Cleanup(func() {
+		execCommand = origExec
+		isMountpointReady = origReady
+		mountPollInterval = origInterval
+	})
+	mountPollInterval = 15 * time.Millisecond
+	execCommand = func(name string, arg ...string) *exec.Cmd {
+		cs := []string{"-test.run=TestHelperProcess", "--", name}
+		cs = append(cs, arg...)
+		cmd := exec.Command(os.Args[0], cs...)
+		cmd.Env = append(os.Environ(), "GO_WANT_HELPER_PROCESS=1", "HELPER_MOUNT_MODE="+mode)
+		cmd.Env = append(cmd.Env, extraEnv...)
+		return cmd
+	}
+}
+
+func TestTailBuffer(t *testing.T) {
+	b := newTailBuffer(8)
+	_, _ = b.Write([]byte("12345"))
+	if got := b.String(); got != "12345" {
+		t.Fatalf("got %q, want %q", got, "12345")
+	}
+	_, _ = b.Write([]byte("67890"))
+	if got := b.String(); got != "34567890" {
+		t.Fatalf("got %q, want %q", got, "34567890")
+	}
+	_, _ = b.Write([]byte("abcdefghijklmnop"))
+	if got := b.String(); got != "ijklmnop" {
+		t.Fatalf("got %q, want %q", got, "ijklmnop")
+	}
+}
+
+func TestCEMount_ChildExitReturnsErrorWithoutPanic(t *testing.T) {
+	withHelperExec(t, "fail")
+	isMountpointReady = func(string) (bool, error) { return false, nil }
+	mountPollInterval = time.Second // verify we fail fast without sleeping 10s
+
+	d, err := newJfsDriver(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.volumes["vol"] = &jfsVolume{
+		Name:       "myfs",
+		Source:     "mysql://user:pass@(127.0.0.1:3306)/jfs",
+		Mountpoint: filepath.Join(t.TempDir(), "mp"),
+		Options:    map[string]string{},
+	}
+
+	start := time.Now()
+	_, err = d.Mount(&volume.MountRequest{Name: "vol", ID: "c1"})
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected error from Mount when juicefs mount exits non-zero")
+	}
+	if !strings.Contains(err.Error(), "allowed minimum version") {
+		t.Fatalf("expected error to include child stderr, got: %v", err)
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("expected fast failure on child exit, took %v", elapsed)
+	}
+	if d.volumes["vol"].connections != 0 {
+		t.Fatalf("connections = %d, want 0 after failed mount", d.volumes["vol"].connections)
+	}
+}
+
+func TestCEMount_TimeoutKillsChildWithoutPanic(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "mount.pid")
+	withHelperExec(t, "hang", "HELPER_PID_FILE="+pidFile)
+	// Leave isMountpointReady as defaultMountpointReady to exercise the real os.Lstat path on a non-inode-1 dir.
+
+	d, err := newJfsDriver(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.volumes["vol"] = &jfsVolume{
+		Name:       "myfs",
+		Source:     "redis://127.0.0.1/1",
+		Mountpoint: filepath.Join(t.TempDir(), "mp"),
+		Options:    map[string]string{},
+	}
+
+	_, err = d.Mount(&volume.MountRequest{Name: "vol", ID: "c1"})
+	if err == nil {
+		t.Fatal("expected timeout error from Mount")
+	}
+	if !strings.Contains(err.Error(), "not ready after 10 attempts") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if d.volumes["vol"].connections != 0 {
+		t.Fatalf("connections = %d, want 0", d.volumes["vol"].connections)
+	}
+	// Verify the hanging child was killed and reaped.
+	if b, readErr := os.ReadFile(pidFile); readErr == nil {
+		if pid, convErr := strconv.Atoi(strings.TrimSpace(string(b))); convErr == nil {
+			if err := syscall.Kill(pid, 0); err == nil {
+				t.Fatalf("expected hanging mount child (pid %d) to be killed", pid)
+			}
+		}
+	}
+}
+
+func TestCEMount_DaemonExitZeroSucceedsWhenReady(t *testing.T) {
+	withHelperExec(t, "exit0")
+	var calls atomic.Int32
+	isMountpointReady = func(string) (bool, error) {
+		// Ready on second check (after process exits 0)
+		return calls.Add(1) >= 2, nil
+	}
+
+	d, err := newJfsDriver(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.volumes["vol"] = &jfsVolume{
+		Name:       "myfs",
+		Source:     "redis://127.0.0.1/1",
+		Mountpoint: filepath.Join(t.TempDir(), "mp"),
+		Options:    map[string]string{},
+	}
+
+	resp, err := d.Mount(&volume.MountRequest{Name: "vol", ID: "c1"})
+	if err != nil {
+		t.Fatalf("Mount failed: %v", err)
+	}
+	if resp.Mountpoint != d.volumes["vol"].Mountpoint {
+		t.Fatalf("Mountpoint = %q, want %q", resp.Mountpoint, d.volumes["vol"].Mountpoint)
+	}
+	if d.volumes["vol"].connections != 1 {
+		t.Fatalf("connections = %d, want 1", d.volumes["vol"].connections)
+	}
+}
+
+func TestCEMount_ReadySucceeds(t *testing.T) {
+	withHelperExec(t, "sleep_short")
+	var calls atomic.Int32
+	isMountpointReady = func(string) (bool, error) {
+		return calls.Add(1) >= 2, nil
+	}
+
+	d, err := newJfsDriver(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.volumes["vol"] = &jfsVolume{
+		Name:       "myfs",
+		Source:     "redis://127.0.0.1/1",
+		Mountpoint: filepath.Join(t.TempDir(), "mp"),
+		Options:    map[string]string{},
+	}
+
+	resp, err := d.Mount(&volume.MountRequest{Name: "vol", ID: "c1"})
+	if err != nil {
+		t.Fatalf("Mount failed: %v", err)
+	}
+	if resp.Mountpoint != d.volumes["vol"].Mountpoint {
+		t.Fatalf("Mountpoint = %q, want %q", resp.Mountpoint, d.volumes["vol"].Mountpoint)
+	}
+	if d.volumes["vol"].connections != 1 {
+		t.Fatalf("connections = %d, want 1", d.volumes["vol"].connections)
+	}
+}
+
+func TestEEMount_NotReadyReturnsErrorWithoutPanic(t *testing.T) {
+	withHelperExec(t, "exit0")
+	isMountpointReady = func(string) (bool, error) { return false, nil }
+
+	d, err := newJfsDriver(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.volumes["eevol"] = &jfsVolume{
+		Name:       "eevol",
+		Source:     "eevol", // no "://", exercises eeMount
+		Mountpoint: filepath.Join(t.TempDir(), "mp"),
+		Options:    map[string]string{},
+	}
+
+	_, err = d.Mount(&volume.MountRequest{Name: "eevol", ID: "c1"})
+	if err == nil {
+		t.Fatal("expected error from eeMount when mountpoint never becomes ready")
+	}
+	if !strings.Contains(err.Error(), "not ready after 3 attempts") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if d.volumes["eevol"].connections != 0 {
+		t.Fatalf("connections = %d, want 0", d.volumes["eevol"].connections)
+	}
 }

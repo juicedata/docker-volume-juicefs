@@ -20,10 +20,121 @@ import (
 )
 
 const (
-	socketAddress = "/run/docker/plugins/jfs.sock"
-	cliPath       = "/usr/bin/juicefs"
-	ceCliPath     = "/bin/juicefs"
+	socketAddress       = "/run/docker/plugins/jfs.sock"
+	cliPath             = "/usr/bin/juicefs"
+	ceCliPath           = "/bin/juicefs"
+	maxMountOutputBytes = 16 * 1024
 )
+
+var (
+	execCommand       = exec.Command
+	isMountpointReady = defaultMountpointReady
+	mountPollInterval = time.Second
+)
+
+type tailBuffer struct {
+	mu  sync.Mutex
+	max int
+	buf []byte
+}
+
+func newTailBuffer(max int) *tailBuffer {
+	return &tailBuffer{max: max}
+}
+
+func (b *tailBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.max <= 0 {
+		return len(p), nil
+	}
+	if len(p) >= b.max {
+		b.buf = append(b.buf[:0], p[len(p)-b.max:]...)
+		return len(p), nil
+	}
+	if overflow := len(b.buf) + len(p) - b.max; overflow > 0 {
+		copy(b.buf, b.buf[overflow:])
+		b.buf = b.buf[:len(b.buf)-overflow]
+	}
+	b.buf = append(b.buf, p...)
+	return len(p), nil
+}
+
+func (b *tailBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return string(b.buf)
+}
+
+func defaultMountpointReady(mountpoint string) (bool, error) {
+	fileinfo, err := os.Lstat(mountpoint)
+	if err != nil {
+		return false, err
+	}
+	stat, ok := fileinfo.Sys().(*syscall.Stat_t)
+	if !ok {
+		return false, fmt.Errorf("Not a syscall.Stat_t")
+	}
+	if stat.Ino != 1 {
+		return false, nil
+	}
+	touch := execCommand("touch", mountpoint+"/.juicefs")
+	if err := touch.Run(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func waitMountReady(mountpoint string, attempts int, done <-chan struct{}, getExitErr func() error) error {
+	var lastErr error
+	checkAfterExit := func() error {
+		if exitErr := getExitErr(); exitErr != nil {
+			return fmt.Errorf("juicefs mount exited: %w", exitErr)
+		}
+		if ready, err := isMountpointReady(mountpoint); ready {
+			return nil
+		} else if err != nil {
+			return fmt.Errorf("juicefs mount exited before %s became ready: %w", mountpoint, err)
+		}
+		return fmt.Errorf("juicefs mount exited before %s became ready", mountpoint)
+	}
+
+	for attempt := 0; attempt < attempts; attempt++ {
+		ready, err := isMountpointReady(mountpoint)
+		if ready {
+			return nil
+		}
+		lastErr = err
+		logrus.Debugf("Error in attempt %d: %#v", attempt+1, err)
+
+		if done != nil {
+			select {
+			case <-done:
+				return checkAfterExit()
+			default:
+			}
+		}
+
+		if attempt+1 < attempts {
+			if done != nil {
+				timer := time.NewTimer(mountPollInterval)
+				select {
+				case <-done:
+					timer.Stop()
+					return checkAfterExit()
+				case <-timer.C:
+				}
+			} else {
+				time.Sleep(mountPollInterval)
+			}
+		}
+	}
+
+	if lastErr != nil {
+		return fmt.Errorf("mountpoint %s not ready after %d attempts: %w", mountpoint, attempts, lastErr)
+	}
+	return fmt.Errorf("mountpoint %s not ready after %d attempts", mountpoint, attempts)
+}
 
 type jfsVolume struct {
 	Name         string
@@ -79,7 +190,7 @@ func (d *jfsDriver) saveState() {
 
 func ceMount(v *jfsVolume) error {
 	options := map[string]string{}
-	format := exec.Command(ceCliPath, "format", "--no-update")
+	format := execCommand(ceCliPath, "format", "--no-update")
 	for k, v := range v.Options {
 		if k == "env" {
 			format.Env = append(os.Environ(), strings.Split(v, ",")...)
@@ -122,7 +233,7 @@ func ceMount(v *jfsVolume) error {
 	}
 
 	// options left for `juicefs mount`
-	mount := exec.Command(ceCliPath, "mount")
+	mount := execCommand(ceCliPath, "mount")
 
 	// Raw mountFlags passthrough - passed directly to juicefs mount
 	// Example: -o mountFlags="--all-squash 1000:1000 --cache-size 10G"
@@ -152,34 +263,50 @@ func ceMount(v *jfsVolume) error {
 	}
 	mount.Args = append(mount.Args, v.Source, v.Mountpoint)
 	logrus.Debug(mount)
-	go func() {
-		output, _ := mount.CombinedOutput()
-		logrus.Debug(string(output))
-	}()
+	outBuf := newTailBuffer(maxMountOutputBytes)
+	mount.Stdout = outBuf
+	mount.Stderr = outBuf
+	if err := mount.Start(); err != nil {
+		return logError("failed to start juicefs mount: %v", err)
+	}
 
-	var fileinfo os.FileInfo
-	var err error
-	for attempt := 0; attempt < 10; attempt++ {
-		if fileinfo, err = os.Lstat(v.Mountpoint); err == nil {
-			stat, ok := fileinfo.Sys().(*syscall.Stat_t)
-			if !ok {
-				return logError("Not a syscall.Stat_t")
-			}
-			if stat.Ino == 1 {
-				touch := exec.Command("touch", v.Mountpoint+"/.juicefs")
-				if err = touch.Run(); err == nil {
-					return nil
-				}
+	var waitErr error
+	done := make(chan struct{})
+	startupOK := make(chan bool, 1)
+	go func() {
+		waitErr = mount.Wait()
+		close(done)
+		if <-startupOK {
+			if waitErr != nil {
+				logrus.Errorf("juicefs mount for %s exited: %v: %s", v.Name, waitErr, strings.TrimSpace(outBuf.String()))
+			} else if out := strings.TrimSpace(outBuf.String()); out != "" {
+				logrus.Debug(out)
 			}
 		}
-		logrus.Debugf("Error in attempt %d: %#v", attempt+1, err)
-		time.Sleep(time.Second)
+	}()
+
+	if err := waitMountReady(v.Mountpoint, 10, done, func() error { return waitErr }); err != nil {
+		select {
+		case <-done:
+		default:
+			if mount.Process != nil {
+				_ = mount.Process.Kill()
+			}
+			<-done
+		}
+		startupOK <- false
+		if out := strings.TrimSpace(outBuf.String()); out != "" {
+			return logError("%v: %s", err, out)
+		}
+		return logError("%v", err)
 	}
-	return logError(err.Error())
+
+	startupOK <- true
+	return nil
 }
 
 func eeMount(v *jfsVolume) error {
-	auth := exec.Command(cliPath, "auth", v.Name)
+	auth := execCommand(cliPath, "auth", v.Name)
 	options := map[string]string{}
 	for k, v := range v.Options {
 		if k == "env" {
@@ -229,7 +356,7 @@ func eeMount(v *jfsVolume) error {
 	}
 
 	// options left for `juicefs mount`
-	mount := exec.Command(cliPath, "mount", v.Name, v.Mountpoint)
+	mount := execCommand(cliPath, "mount", v.Name, v.Mountpoint)
 
 	// Raw mountFlags passthrough - passed directly to juicefs mount
 	// Example: -o mountFlags="--all-squash 1000:1000 --cache-size 10G"
@@ -267,25 +394,10 @@ func eeMount(v *jfsVolume) error {
 		return logError(err.Error())
 	}
 
-	var fileinfo os.FileInfo
-	var err error
-	for attempt := 0; attempt < 3; attempt++ {
-		if fileinfo, err = os.Lstat(v.Mountpoint); err == nil {
-			stat, ok := fileinfo.Sys().(*syscall.Stat_t)
-			if !ok {
-				return logError("Not a syscall.Stat_t")
-			}
-			if stat.Ino == 1 {
-				touch := exec.Command("touch", v.Mountpoint+"/.juicefs")
-				if err = touch.Run(); err == nil {
-					return nil
-				}
-			}
-		}
-		logrus.Debugf("Error in attempt %d: %#v", attempt+1, err)
-		time.Sleep(time.Second)
+	if err := waitMountReady(v.Mountpoint, 3, nil, nil); err != nil {
+		return logError("%v", err)
 	}
-	return logError(err.Error())
+	return nil
 }
 
 func mountVolume(v *jfsVolume) error {

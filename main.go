@@ -22,7 +22,7 @@ import (
 const (
 	socketAddress = "/run/docker/plugins/jfs.sock"
 	cliPath       = "/usr/bin/juicefs"
-	ceCliPath     = "/bin/juicefs"
+	ceCliPath     = "/usr/local/bin/juicefs-ce"
 )
 
 type jfsVolume struct {

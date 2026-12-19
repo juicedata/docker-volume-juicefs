@@ -37,7 +37,7 @@ services:
       - MINIO_ROOT_USER=${MINIO_ROOT_USER}
       - MINIO_ROOT_PASSWORD=${MINIO_ROOT_PASSWORD}
 __EOF__
-	[ -x "${TEST_BASEDIR}/juicefs" ] || cp -af "${ROOTFS_DIR}/bin/juicefs" "${TEST_BASEDIR}/juicefs"
+	[ -x "${TEST_BASEDIR}/juicefs" ] || cp -af "${ROOTFS_DIR}/usr/local/bin/juicefs-ce" "${TEST_BASEDIR}/juicefs"
 	cd "${TEST_BASEDIR}"
 	mkdir -p minio-data && chown -R 1001:1001 minio-data
 	docker-compose up -d

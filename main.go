@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/ioutil"
 	"os"
@@ -30,6 +31,7 @@ var (
 	execCommand       = exec.Command
 	isMountpointReady = defaultMountpointReady
 	mountPollInterval = time.Second
+	mountWaitDelay    = 2 * time.Second
 )
 
 type tailBuffer struct {
@@ -85,20 +87,17 @@ func defaultMountpointReady(mountpoint string) (bool, error) {
 	return true, nil
 }
 
+func killProcessGroup(p *os.Process) {
+	if p == nil || p.Pid <= 0 {
+		return
+	}
+	if err := syscall.Kill(-p.Pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+		_ = p.Kill()
+	}
+}
+
 func waitMountReady(mountpoint string, attempts int, done <-chan struct{}, getExitErr func() error) error {
 	var lastErr error
-	checkAfterExit := func() error {
-		if exitErr := getExitErr(); exitErr != nil {
-			return fmt.Errorf("juicefs mount exited: %w", exitErr)
-		}
-		if ready, err := isMountpointReady(mountpoint); ready {
-			return nil
-		} else if err != nil {
-			return fmt.Errorf("juicefs mount exited before %s became ready: %w", mountpoint, err)
-		}
-		return fmt.Errorf("juicefs mount exited before %s became ready", mountpoint)
-	}
-
 	for attempt := 0; attempt < attempts; attempt++ {
 		ready, err := isMountpointReady(mountpoint)
 		if ready {
@@ -110,7 +109,10 @@ func waitMountReady(mountpoint string, attempts int, done <-chan struct{}, getEx
 		if done != nil {
 			select {
 			case <-done:
-				return checkAfterExit()
+				if exitErr := getExitErr(); exitErr != nil {
+					return fmt.Errorf("juicefs mount exited: %w", exitErr)
+				}
+				done = nil
 			default:
 			}
 		}
@@ -121,7 +123,10 @@ func waitMountReady(mountpoint string, attempts int, done <-chan struct{}, getEx
 				select {
 				case <-done:
 					timer.Stop()
-					return checkAfterExit()
+					if exitErr := getExitErr(); exitErr != nil {
+						return fmt.Errorf("juicefs mount exited: %w", exitErr)
+					}
+					done = nil
 				case <-timer.C:
 				}
 			} else {
@@ -266,6 +271,8 @@ func ceMount(v *jfsVolume) error {
 	outBuf := newTailBuffer(maxMountOutputBytes)
 	mount.Stdout = outBuf
 	mount.Stderr = outBuf
+	mount.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	mount.WaitDelay = mountWaitDelay
 	if err := mount.Start(); err != nil {
 		return logError("failed to start juicefs mount: %v", err)
 	}
@@ -274,7 +281,11 @@ func ceMount(v *jfsVolume) error {
 	done := make(chan struct{})
 	startupOK := make(chan bool, 1)
 	go func() {
-		waitErr = mount.Wait()
+		err := mount.Wait()
+		if errors.Is(err, exec.ErrWaitDelay) && mount.ProcessState != nil && mount.ProcessState.Success() {
+			err = nil
+		}
+		waitErr = err
 		close(done)
 		if <-startupOK {
 			if waitErr != nil {
@@ -289,9 +300,7 @@ func ceMount(v *jfsVolume) error {
 		select {
 		case <-done:
 		default:
-			if mount.Process != nil {
-				_ = mount.Process.Kill()
-			}
+			killProcessGroup(mount.Process)
 			<-done
 		}
 		startupOK <- false

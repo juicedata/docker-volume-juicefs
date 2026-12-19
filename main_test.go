@@ -1,12 +1,14 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -283,6 +285,62 @@ func buildAuthArgs(options map[string]string) []string {
 	return args
 }
 
+func writePIDAtomic(path string, pid int) error {
+	tmp := fmt.Sprintf("%s.%d.tmp", path, pid)
+	if err := os.WriteFile(tmp, []byte(strconv.Itoa(pid)), 0600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+func waitForPIDFile(t *testing.T, path string, timeout time.Duration) int {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if b, err := os.ReadFile(path); err == nil {
+			if pid, convErr := strconv.Atoi(strings.TrimSpace(string(b))); convErr == nil && pid > 0 {
+				return pid
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for valid PID file %s", path)
+	return 0
+}
+
+func isProcessDead(pid int) bool {
+	err := syscall.Kill(pid, 0)
+	if errors.Is(err, syscall.ESRCH) {
+		return true
+	}
+	if err != nil {
+		return false
+	}
+	// An orphaned grandchild in a container without an init reaper can remain a zombie (Z).
+	data, readErr := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+	if readErr != nil {
+		return errors.Is(readErr, os.ErrNotExist)
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.HasPrefix(line, "State:") && strings.Contains(line, "\tZ") {
+			return true
+		}
+	}
+	return false
+}
+
+func assertProcessDead(t *testing.T, label string, pid int) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if isProcessDead(pid) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("expected %s (pid %d) to be terminated", label, pid)
+}
+
 // TestHelperProcess isn't a real test; it is invoked as a subprocess by
 // fakeExecCommand to simulate juicefs CLI behaviors without external binaries.
 func TestHelperProcess(t *testing.T) {
@@ -305,14 +363,32 @@ func TestHelperProcess(t *testing.T) {
 	switch subcmd {
 	case "format", "auth":
 		os.Exit(0)
+	case "worker":
+		if pidFile := os.Getenv("HELPER_WORKER_PID_FILE"); pidFile != "" {
+			_ = writePIDAtomic(pidFile, os.Getpid())
+		}
+		time.Sleep(30 * time.Second)
+		os.Exit(0)
 	case "mount":
 		switch mode {
 		case "fail":
 			fmt.Fprintln(os.Stderr, "load setting: check version: allowed minimum version: 1.1.0-A")
 			os.Exit(1)
-		case "hang":
+		case "hang", "hang_detached":
+			// Spawn a worker child that inherits stdout/stderr, mimicking CE 1.3.1's supervisor+worker.
+			worker := exec.Command(os.Args[0], "-test.run=TestHelperProcess", "--", "helper", "worker")
+			worker.Env = os.Environ()
+			worker.Stdout = os.Stdout
+			worker.Stderr = os.Stderr
+			if mode == "hang_detached" {
+				worker.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+			}
+			if err := worker.Start(); err != nil {
+				fmt.Fprintf(os.Stderr, "failed to start worker: %v\n", err)
+				os.Exit(2)
+			}
 			if pidFile := os.Getenv("HELPER_PID_FILE"); pidFile != "" {
-				_ = os.WriteFile(pidFile, []byte(fmt.Sprintf("%d", os.Getpid())), 0600)
+				_ = writePIDAtomic(pidFile, os.Getpid())
 			}
 			time.Sleep(30 * time.Second)
 			os.Exit(0)
@@ -331,10 +407,12 @@ func withHelperExec(t *testing.T, mode string, extraEnv ...string) {
 	origExec := execCommand
 	origReady := isMountpointReady
 	origInterval := mountPollInterval
+	origWaitDelay := mountWaitDelay
 	t.Cleanup(func() {
 		execCommand = origExec
 		isMountpointReady = origReady
 		mountPollInterval = origInterval
+		mountWaitDelay = origWaitDelay
 	})
 	mountPollInterval = 15 * time.Millisecond
 	execCommand = func(name string, arg ...string) *exec.Cmd {
@@ -397,9 +475,24 @@ func TestCEMount_ChildExitReturnsErrorWithoutPanic(t *testing.T) {
 }
 
 func TestCEMount_TimeoutKillsChildWithoutPanic(t *testing.T) {
-	pidFile := filepath.Join(t.TempDir(), "mount.pid")
-	withHelperExec(t, "hang", "HELPER_PID_FILE="+pidFile)
-	// Leave isMountpointReady as defaultMountpointReady to exercise the real os.Lstat path on a non-inode-1 dir.
+	pidDir := t.TempDir()
+	pidFile := filepath.Join(pidDir, "mount.pid")
+	workerPidFile := filepath.Join(pidDir, "worker.pid")
+	withHelperExec(t, "hang", "HELPER_PID_FILE="+pidFile, "HELPER_WORKER_PID_FILE="+workerPidFile)
+
+	// Wait for both supervisor and worker PIDs to be recorded before starting the shortened
+	// readiness retry budget, while still exercising the real defaultMountpointReady path.
+	var waitOnce sync.Once
+	var parentPID, workerPID int
+	var budgetStart time.Time
+	isMountpointReady = func(mp string) (bool, error) {
+		waitOnce.Do(func() {
+			parentPID = waitForPIDFile(t, pidFile, 5*time.Second)
+			workerPID = waitForPIDFile(t, workerPidFile, 5*time.Second)
+			budgetStart = time.Now()
+		})
+		return defaultMountpointReady(mp)
+	}
 
 	d, err := newJfsDriver(t.TempDir())
 	if err != nil {
@@ -413,22 +506,101 @@ func TestCEMount_TimeoutKillsChildWithoutPanic(t *testing.T) {
 	}
 
 	_, err = d.Mount(&volume.MountRequest{Name: "vol", ID: "c1"})
+	elapsed := time.Since(budgetStart)
 	if err == nil {
 		t.Fatal("expected timeout error from Mount")
 	}
 	if !strings.Contains(err.Error(), "not ready after 10 attempts") {
 		t.Fatalf("unexpected error: %v", err)
 	}
+	if parentPID <= 0 || workerPID <= 0 {
+		t.Fatalf("expected valid parent (%d) and worker (%d) PIDs", parentPID, workerPID)
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("expected prompt timeout cleanup well before 30s child sleep, took %v", elapsed)
+	}
 	if d.volumes["vol"].connections != 0 {
 		t.Fatalf("connections = %d, want 0", d.volumes["vol"].connections)
 	}
-	// Verify the hanging child was killed and reaped.
-	if b, readErr := os.ReadFile(pidFile); readErr == nil {
-		if pid, convErr := strconv.Atoi(strings.TrimSpace(string(b))); convErr == nil {
-			if err := syscall.Kill(pid, 0); err == nil {
-				t.Fatalf("expected hanging mount child (pid %d) to be killed", pid)
-			}
+	// Verify both the supervisor and its mount worker (which inherited stdout/stderr) were terminated.
+	assertProcessDead(t, "mount supervisor", parentPID)
+	assertProcessDead(t, "mount worker", workerPID)
+}
+
+func TestCEMount_TimeoutBoundsDetachedStdio(t *testing.T) {
+	pidDir := t.TempDir()
+	pidFile := filepath.Join(pidDir, "mount.pid")
+	workerPidFile := filepath.Join(pidDir, "worker.pid")
+	withHelperExec(t, "hang_detached", "HELPER_PID_FILE="+pidFile, "HELPER_WORKER_PID_FILE="+workerPidFile)
+	mountWaitDelay = 150 * time.Millisecond
+
+	var waitOnce sync.Once
+	var parentPID, workerPID int
+	var budgetStart time.Time
+	isMountpointReady = func(mp string) (bool, error) {
+		waitOnce.Do(func() {
+			parentPID = waitForPIDFile(t, pidFile, 5*time.Second)
+			workerPID = waitForPIDFile(t, workerPidFile, 5*time.Second)
+			budgetStart = time.Now()
+		})
+		return false, nil
+	}
+	t.Cleanup(func() {
+		if workerPID > 0 {
+			_ = syscall.Kill(workerPID, syscall.SIGKILL)
 		}
+	})
+
+	d, err := newJfsDriver(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.volumes["vol"] = &jfsVolume{
+		Name:       "myfs",
+		Source:     "redis://127.0.0.1/1",
+		Mountpoint: filepath.Join(t.TempDir(), "mp"),
+		Options:    map[string]string{},
+	}
+
+	_, err = d.Mount(&volume.MountRequest{Name: "vol", ID: "c1"})
+	elapsed := time.Since(budgetStart)
+	if err == nil {
+		t.Fatal("expected timeout error from Mount")
+	}
+	if !strings.Contains(err.Error(), "not ready after 10 attempts") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("expected Mount to return promptly via WaitDelay despite detached stdio holder, took %v", elapsed)
+	}
+	assertProcessDead(t, "mount supervisor", parentPID)
+}
+
+func TestWaitMountReady_ContinuesRetryingAfterExitZero(t *testing.T) {
+	origReady := isMountpointReady
+	origInterval := mountPollInterval
+	t.Cleanup(func() {
+		isMountpointReady = origReady
+		mountPollInterval = origInterval
+	})
+	mountPollInterval = 5 * time.Millisecond
+
+	var calls atomic.Int32
+	isMountpointReady = func(string) (bool, error) {
+		if calls.Add(1) < 4 {
+			return false, fmt.Errorf("transient touch error")
+		}
+		return true, nil
+	}
+
+	done := make(chan struct{})
+	close(done)
+
+	if err := waitMountReady("/tmp/fake-mp", 5, done, func() error { return nil }); err != nil {
+		t.Fatalf("waitMountReady failed after exit 0 despite readiness on attempt 4: %v", err)
+	}
+	if got := calls.Load(); got != 4 {
+		t.Fatalf("readiness calls = %d, want 4", got)
 	}
 }
 
@@ -436,8 +608,11 @@ func TestCEMount_DaemonExitZeroSucceedsWhenReady(t *testing.T) {
 	withHelperExec(t, "exit0")
 	var calls atomic.Int32
 	isMountpointReady = func(string) (bool, error) {
-		// Ready on second check (after process exits 0)
-		return calls.Add(1) >= 2, nil
+		// Fail with transient errors across multiple attempts (including after exit 0) before succeeding.
+		if calls.Add(1) < 4 {
+			return false, fmt.Errorf("transient touch error")
+		}
+		return true, nil
 	}
 
 	d, err := newJfsDriver(t.TempDir())
@@ -460,6 +635,9 @@ func TestCEMount_DaemonExitZeroSucceedsWhenReady(t *testing.T) {
 	}
 	if d.volumes["vol"].connections != 1 {
 		t.Fatalf("connections = %d, want 1", d.volumes["vol"].connections)
+	}
+	if got := calls.Load(); got != 4 {
+		t.Fatalf("readiness calls = %d, want 4", got)
 	}
 }
 

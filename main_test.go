@@ -1,6 +1,7 @@
 package main
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -271,4 +272,129 @@ func buildAuthArgs(options map[string]string) []string {
 	}
 
 	return args
+}
+
+func TestBuildEnv(t *testing.T) {
+	if got := buildEnv(map[string]string{}); got != nil {
+		t.Fatalf("expected nil env when unset, got %v", got)
+	}
+	if got := buildEnv(map[string]string{"env": ""}); got != nil {
+		t.Fatalf("expected nil env when empty, got %v", got)
+	}
+	if got := buildEnv(map[string]string{"env": ",,"}); got != nil {
+		t.Fatalf("expected nil env for empty segments, got %v", got)
+	}
+
+	got := buildEnv(map[string]string{
+		"env": "AWS_REGION=eu-central-1,AWS_ENDPOINT_URL=https://s3.example.com,JFS_RSA_PASSPHRASE=secret",
+	})
+	for _, want := range []string{
+		"AWS_REGION=eu-central-1",
+		"AWS_ENDPOINT_URL=https://s3.example.com",
+		"JFS_RSA_PASSPHRASE=secret",
+	} {
+		if !slices.Contains(got, want) {
+			t.Errorf("buildEnv() missing %q", want)
+		}
+	}
+}
+
+func TestEnvPassedToCECommands(t *testing.T) {
+	v := &jfsVolume{
+		Name:       "myvol",
+		Source:     "postgres://user:pass@db:5432/jfs",
+		Mountpoint: "/jfs/volumes/myvol",
+		Options: map[string]string{
+			"env":        "AWS_REGION=eu-central-1,AWS_ENDPOINT_URL=https://s3.example.com",
+			"storage":    "s3",
+			"bucket":     "mybucket",
+			"cache-size": "1024",
+		},
+	}
+
+	formatCmd, mountCmd := newCECommands(v)
+	configCmd := newCEConfigCmd(v)
+
+	for name, cmd := range map[string]*struct {
+		env  []string
+		args []string
+	}{
+		"format": {env: formatCmd.Env, args: formatCmd.Args},
+		"mount":  {env: mountCmd.Env, args: mountCmd.Args},
+		"config": {env: configCmd.Env, args: configCmd.Args},
+	} {
+		for _, want := range []string{
+			"AWS_REGION=eu-central-1",
+			"AWS_ENDPOINT_URL=https://s3.example.com",
+		} {
+			if !slices.Contains(cmd.env, want) {
+				t.Errorf("CE %s command Env missing %q", name, want)
+			}
+		}
+		for _, arg := range cmd.args {
+			if strings.HasPrefix(arg, "--env") {
+				t.Errorf("CE %s command should not pass env as CLI flag, got %q", name, arg)
+			}
+		}
+	}
+
+	// Without env option, Env stays nil (inherits process environment).
+	vNoEnv := &jfsVolume{
+		Name:       "myvol",
+		Source:     "redis://127.0.0.1/1",
+		Mountpoint: "/jfs/volumes/myvol",
+		Options:    map[string]string{},
+	}
+	f2, m2 := newCECommands(vNoEnv)
+	c2 := newCEConfigCmd(vNoEnv)
+	if f2.Env != nil || m2.Env != nil || c2.Env != nil {
+		t.Errorf("expected nil Env when env option is unset")
+	}
+}
+
+func TestEnvPassedToEECommands(t *testing.T) {
+	v := &jfsVolume{
+		Name:       "myvol",
+		Source:     "myvol",
+		Mountpoint: "/jfs/volumes/myvol",
+		Options: map[string]string{
+			"env":   "AWS_REGION=us-west-2,JFS_RSA_PASSPHRASE=secret",
+			"token": "tok",
+		},
+	}
+
+	authCmd, mountCmd := newEECommands(v)
+
+	for name, cmd := range map[string]*struct {
+		env  []string
+		args []string
+	}{
+		"auth":  {env: authCmd.Env, args: authCmd.Args},
+		"mount": {env: mountCmd.Env, args: mountCmd.Args},
+	} {
+		for _, want := range []string{
+			"AWS_REGION=us-west-2",
+			"JFS_RSA_PASSPHRASE=secret",
+		} {
+			if !slices.Contains(cmd.env, want) {
+				t.Errorf("EE %s command Env missing %q", name, want)
+			}
+		}
+		for _, arg := range cmd.args {
+			if strings.HasPrefix(arg, "--env") {
+				t.Errorf("EE %s command should not pass env as CLI flag, got %q", name, arg)
+			}
+		}
+	}
+
+	vNoEnv := &jfsVolume{
+		Name:       "myvol",
+		Source:     "myvol",
+		Mountpoint: "/jfs/volumes/myvol",
+		Options:    map[string]string{},
+	}
+	a2, m2 := newEECommands(vNoEnv)
+	if a2.Env != nil || m2.Env != nil {
+		t.Errorf("expected nil Env when env option is unset")
+	}
 }

@@ -77,16 +77,37 @@ func (d *jfsDriver) saveState() {
 	}
 }
 
-func ceMount(v *jfsVolume) error {
+func buildEnv(options map[string]string) []string {
+	raw, ok := options["env"]
+	if !ok || raw == "" {
+		return nil
+	}
+	var extra []string
+	for _, entry := range strings.Split(raw, ",") {
+		if entry != "" {
+			extra = append(extra, entry)
+		}
+	}
+	if len(extra) == 0 {
+		return nil
+	}
+	return append(os.Environ(), extra...)
+}
+
+func newCECommands(v *jfsVolume) (*exec.Cmd, *exec.Cmd) {
 	options := map[string]string{}
-	format := exec.Command(ceCliPath, "format", "--no-update")
-	for k, v := range v.Options {
+	for k, val := range v.Options {
 		if k == "env" {
-			format.Env = append(os.Environ(), strings.Split(v, ",")...)
-			logrus.Debugf("modified env: %s", format.Env)
 			continue
 		}
-		options[k] = v
+		options[k] = val
+	}
+
+	env := buildEnv(v.Options)
+
+	format := exec.Command(ceCliPath, "format", "--no-update")
+	if env != nil {
+		format.Env = env
 	}
 	// Raw formatFlags passthrough - passed directly to juicefs format
 	// Example: -o formatFlags="--compress lz4 --trash-days 0"
@@ -115,14 +136,12 @@ func ceMount(v *jfsVolume) error {
 		delete(options, formatOption)
 	}
 	format.Args = append(format.Args, v.Source, v.Name)
-	logrus.Debug(format)
-	if out, err := format.CombinedOutput(); err != nil {
-		logrus.Errorf("juicefs format error: %s", out)
-		return logError(err.Error())
-	}
 
 	// options left for `juicefs mount`
 	mount := exec.Command(ceCliPath, "mount")
+	if env != nil {
+		mount.Env = env
+	}
 
 	// Raw mountFlags passthrough - passed directly to juicefs mount
 	// Example: -o mountFlags="--all-squash 1000:1000 --cache-size 10G"
@@ -151,6 +170,21 @@ func ceMount(v *jfsVolume) error {
 		mount.Args = append(mount.Args, fmt.Sprintf("--%s=%s", mountOption, val))
 	}
 	mount.Args = append(mount.Args, v.Source, v.Mountpoint)
+
+	return format, mount
+}
+
+func ceMount(v *jfsVolume) error {
+	format, mount := newCECommands(v)
+	if format.Env != nil {
+		logrus.Debugf("modified env: %s", format.Env)
+	}
+	logrus.Debug(format)
+	if out, err := format.CombinedOutput(); err != nil {
+		logrus.Errorf("juicefs format error: %s", out)
+		return logError(err.Error())
+	}
+
 	logrus.Debug(mount)
 	go func() {
 		output, _ := mount.CombinedOutput()
@@ -178,16 +212,20 @@ func ceMount(v *jfsVolume) error {
 	return logError(err.Error())
 }
 
-func eeMount(v *jfsVolume) error {
-	auth := exec.Command(cliPath, "auth", v.Name)
+func newEECommands(v *jfsVolume) (*exec.Cmd, *exec.Cmd) {
 	options := map[string]string{}
-	for k, v := range v.Options {
+	for k, val := range v.Options {
 		if k == "env" {
-			auth.Env = append(os.Environ(), strings.Split(v, ",")...)
-			logrus.Debugf("modified env: %s", auth.Env)
 			continue
 		}
-		options[k] = v
+		options[k] = val
+	}
+
+	env := buildEnv(v.Options)
+
+	auth := exec.Command(cliPath, "auth", v.Name)
+	if env != nil {
+		auth.Env = env
 	}
 	// Raw authFlags passthrough - passed directly to juicefs auth
 	// Example: -o authFlags="--token xxx --access-key yyy"
@@ -222,14 +260,12 @@ func eeMount(v *jfsVolume) error {
 			delete(options, authOption)
 		}
 	}
-	logrus.Debug(auth)
-	if out, err := auth.CombinedOutput(); err != nil {
-		logrus.Errorf("juicefs auth error: %s", out)
-		return logError(err.Error())
-	}
 
 	// options left for `juicefs mount`
 	mount := exec.Command(cliPath, "mount", v.Name, v.Mountpoint)
+	if env != nil {
+		mount.Env = env
+	}
 
 	// Raw mountFlags passthrough - passed directly to juicefs mount
 	// Example: -o mountFlags="--all-squash 1000:1000 --cache-size 10G"
@@ -261,6 +297,21 @@ func eeMount(v *jfsVolume) error {
 	for mountOption, val := range options {
 		mount.Args = append(mount.Args, fmt.Sprintf("--%s=%s", mountOption, val))
 	}
+
+	return auth, mount
+}
+
+func eeMount(v *jfsVolume) error {
+	auth, mount := newEECommands(v)
+	if auth.Env != nil {
+		logrus.Debugf("modified env: %s", auth.Env)
+	}
+	logrus.Debug(auth)
+	if out, err := auth.CombinedOutput(); err != nil {
+		logrus.Errorf("juicefs auth error: %s", out)
+		return logError(err.Error())
+	}
+
 	logrus.Debug(mount)
 	if out, err := mount.CombinedOutput(); err != nil {
 		logrus.Errorf("juicefs mount error: %s", out)
@@ -386,8 +437,16 @@ func getCacheDirs(v *jfsVolume) []string {
 	return dirs
 }
 
+func newCEConfigCmd(v *jfsVolume) *exec.Cmd {
+	cmd := exec.Command(ceCliPath, "config", v.Source)
+	if env := buildEnv(v.Options); env != nil {
+		cmd.Env = env
+	}
+	return cmd
+}
+
 func getVolumeUUID(v *jfsVolume) string {
-	out, err := exec.Command(ceCliPath, "config", v.Source).CombinedOutput()
+	out, err := newCEConfigCmd(v).CombinedOutput()
 	if err != nil {
 		logrus.Warnf("failed to get config for volume %s: %v: %s", v.Name, err, out)
 		return ""
